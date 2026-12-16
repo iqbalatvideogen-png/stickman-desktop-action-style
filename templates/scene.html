@@ -1,0 +1,587 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Desktop stickman action sample</title>
+<!-- Scene HTML contract: ?aspect=16:9|9:16, ?capture=1 for renderer control.
+     window.__scene = {duration, fps, width, height, renderAt(t), ready, events, texts(t)}.
+     Pure Canvas2D, deterministic: every frame is a function of t (seeded mulberry32 only).
+     Original code written for this skill library. -->
+<style>html,body{margin:0;height:100%;background:#151515}body{display:flex;align-items:center;justify-content:center}canvas{display:block;max-width:100vw;max-height:100vh}</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script>
+// ===== stick-core: shared deterministic helpers (original code) =====
+const Q = new URLSearchParams(location.search);
+const ASPECT = Q.get('aspect') === '9:16' ? '9:16' : '16:9';
+const PORTRAIT = ASPECT === '9:16';
+const W = PORTRAIT ? 1080 : 1920, H = PORTRAIT ? 1920 : 1080;
+const CAPTURE = Q.get('capture') === '1';
+const SAFE = PORTRAIT ? { x0: 72, x1: 1008, y0: 140, y1: 1700 } : { x0: 96, x1: 1824, y0: 72, y1: 988 };
+const cv = document.getElementById('stage');
+cv.width = W; cv.height = H;
+const ctx = cv.getContext('2d');
+let TEXTS = [];
+
+function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+function rnd(seed) { return mulberry32((seed * 2654435761) >>> 0)(); }
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const lerp = (a, b, u) => a + (b - a) * u;
+const inv = (a, b, x) => clamp((x - a) / (b - a));
+const E = {
+  lin: u => u,
+  io: u => u < .5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2,
+  out: u => 1 - Math.pow(1 - u, 3),
+  in: u => u * u * u,
+  back: u => { const c = 1.9, c3 = c + 1; return 1 + c3 * Math.pow(u - 1, 3) + c * Math.pow(u - 1, 2); },
+  sine: u => .5 - .5 * Math.cos(Math.PI * u),
+};
+const seg = (t, t0, t1, e = E.io) => e(inv(t0, t1, t));
+// damped settle: 0 at dt=0, overshoots, rests at 1
+const spring = (dt, f = 13, d = 6) => dt <= 0 ? 0 : 1 - Math.exp(-d * dt) * Math.cos(f * dt);
+function mix(a, b, u) {
+  if (Array.isArray(a)) return a.map((x, i) => mix(x, b[i], u));
+  if (a && typeof a === 'object') { const o = {}; for (const k in a) o[k] = (b && k in b) ? mix(a[k], b[k], u) : a[k]; return o; }
+  if (typeof a === 'number') return lerp(a, b, u);
+  return u < .5 ? a : b;
+}
+// keyframe track: [[t, value, ease?], ...] -> f(t)
+function track(keys) {
+  return t => {
+    if (t <= keys[0][0]) return keys[0][1];
+    for (let i = 1; i < keys.length; i++) {
+      const [t1, v1, e] = keys[i];
+      if (t <= t1) { const [t0, v0] = keys[i - 1]; return mix(v0, v1, (e || E.io)(inv(t0, t1, t))); }
+    }
+    return keys[keys.length - 1][1];
+  };
+}
+// which shot is active: shots = [{t0,t1,...}]
+const shotAt = (shots, t) => shots.find(s => t >= s.t0 && t < s.t1) || shots[shots.length - 1];
+
+// ---- two-bone IK: never stretches a bone; unreachable targets clamp ----
+function ik2(ax, ay, tx, ty, l1, l2, bend) {
+  const dx = tx - ax, dy = ty - ay, d = Math.hypot(dx, dy) || 1e-6;
+  const dd = clamp(d, Math.abs(l1 - l2) + 1e-3, (l1 + l2) * .999);
+  const a = Math.atan2(dy, dx);
+  const A = Math.acos(clamp((l1 * l1 + dd * dd - l2 * l2) / (2 * l1 * dd), -1, 1));
+  const ang = a + bend * A;
+  return { jx: ax + Math.cos(ang) * l1, jy: ay + Math.sin(ang) * l1, ex: ax + Math.cos(a) * dd, ey: ay + Math.sin(a) * dd };
+}
+
+// ---- ink lines with stable seeded wobble ----
+function jitterPts(pts, seed, amp) {
+  if (!amp) return pts;
+  const r = mulberry32(seed | 0);
+  return pts.map(([x, y]) => [x + (r() - .5) * amp, y + (r() - .5) * amp]);
+}
+function smoothPath(c, pts) {
+  c.beginPath(); c.moveTo(pts[0][0], pts[0][1]);
+  if (pts.length === 2) { c.lineTo(pts[1][0], pts[1][1]); return; }
+  for (let i = 1; i < pts.length - 1; i++) {
+    const mx = (pts[i][0] + pts[i + 1][0]) / 2, my = (pts[i][1] + pts[i + 1][1]) / 2;
+    c.quadraticCurveTo(pts[i][0], pts[i][1], mx, my);
+  }
+  const l = pts[pts.length - 1]; c.lineTo(l[0], l[1]);
+}
+function ink(c, pts, w, color, seed = 1, amp = 0) {
+  if (!pts || pts.length < 2 || polyLen(pts) < .5) return;
+  c.save(); c.lineCap = 'round'; c.lineJoin = 'round'; c.lineWidth = w; c.strokeStyle = color;
+  if (pts.length <= 4) pts = dense(pts, Math.max(4, w * 1.5));
+  smoothPath(c, jitterPts(pts, seed, amp)); c.stroke(); c.restore();
+}
+function subdiv(a, b, n) { const o = []; for (let i = 0; i <= n; i++) o.push([lerp(a[0], b[0], i / n), lerp(a[1], b[1], i / n)]); return o; }
+function arcPts(cx, cy, rx, ry, a0, a1, n = 24) {
+  const o = []; for (let i = 0; i <= n; i++) { const a = (a0 + (a1 - a0) * i / n) * Math.PI / 180; o.push([cx + Math.cos(a) * rx, cy + Math.sin(a) * ry]); } return o;
+}
+function polyLen(p) { let L = 0; for (let i = 1; i < p.length; i++) L += Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1]); return L; }
+// prefix of a polyline by fraction u of its length
+function partial(p, u) {
+  if (u >= 1) return p; if (u <= 0) return [p[0], p[0]];
+  const L = polyLen(p) * u; let acc = 0; const o = [p[0]];
+  for (let i = 1; i < p.length; i++) {
+    const s = Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1]);
+    if (acc + s >= L) { const k = (L - acc) / (s || 1); o.push([lerp(p[i - 1][0], p[i][0], k), lerp(p[i - 1][1], p[i][1], k)]); return o; }
+    acc += s; o.push(p[i]);
+  }
+  return o;
+}
+// densify a polyline so wobble reads organic
+function dense(p, step = 10) {
+  const o = [p[0]];
+  for (let i = 1; i < p.length; i++) {
+    const n = Math.max(1, Math.round(Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1]) / step));
+    for (let k = 1; k <= n; k++) o.push([lerp(p[i - 1][0], p[i][0], k / n), lerp(p[i - 1][1], p[i][1], k / n)]);
+  }
+  return o;
+}
+
+// ---- monoline stroke lettering (caps, digits, punctuation). Cap height = 1 ----
+const A_ = arcPts;
+const GLY = {
+  'A': [.62, [[[0, 1], [.31, 0], [.62, 1]], [[.12, .64], [.5, .64]]]],
+  'B': [.6, [[[0, 1], [0, 0]], [[0, 0], [.3, 0], ...A_(.3, .24, .24, .24, -90, 90, 10), [0, .48]], [[0, .48], [.33, .48], ...A_(.33, .74, .26, .26, -90, 90, 10), [0, 1]]]],
+  'C': [.62, [A_(.36, .5, .34, .5, -42, -318, 22)]],
+  'D': [.62, [[[0, 0], [0, 1]], [[0, 0], [.2, 0], ...A_(.2, .5, .4, .5, -90, 90, 16), [0, 1]]]],
+  'E': [.54, [[[.54, 0], [0, 0], [0, 1], [.54, 1]], [[0, .5], [.42, .5]]]],
+  'F': [.52, [[[.52, 0], [0, 0], [0, 1]], [[0, .5], [.4, .5]]]],
+  'G': [.66, [A_(.35, .5, .34, .5, -40, -352, 22), [[.4, .58], [.68, .58], [.68, .96]]]],
+  'H': [.58, [[[0, 0], [0, 1]], [[.58, 0], [.58, 1]], [[0, .5], [.58, .5]]]],
+  'I': [.2, [[[.1, 0], [.1, 1]]]],
+  'J': [.5, [[[.48, 0], [.48, .7], ...A_(.26, .7, .22, .3, 0, 175, 10)]]],
+  'K': [.56, [[[0, 0], [0, 1]], [[.55, 0], [0, .62]], [[.18, .46], [.58, 1]]]],
+  'L': [.5, [[[0, 0], [0, 1], [.5, 1]]]],
+  'M': [.74, [[[0, 1], [0, 0], [.37, .64], [.74, 0], [.74, 1]]]],
+  'N': [.6, [[[0, 1], [0, 0], [.6, 1], [.6, 0]]]],
+  'O': [.72, [A_(.36, .5, .36, .5, -90, 270, 28)]],
+  'P': [.56, [[[0, 1], [0, 0], [.28, 0], ...A_(.28, .26, .26, .26, -90, 90, 10), [0, .52]]]],
+  'Q': [.72, [A_(.36, .5, .36, .5, -90, 270, 28), [[.44, .7], [.76, 1.05]]]],
+  'R': [.58, [[[0, 1], [0, 0], [.28, 0], ...A_(.28, .26, .26, .26, -90, 90, 10), [0, .52]], [[.24, .52], [.58, 1]]]],
+  'S': [.58, [[...A_(.3, .25, .27, .25, -25, -270, 12), ...A_(.3, .75, .29, .25, -90, 155, 12)]]],
+  'T': [.6, [[[0, 0], [.6, 0]], [[.3, 0], [.3, 1]]]],
+  'U': [.6, [[[0, 0], [0, .66], ...A_(.3, .66, .3, .34, 180, 0, 14), [.6, 0]]]],
+  'V': [.62, [[[0, 0], [.31, 1], [.62, 0]]]],
+  'W': [.86, [[[0, 0], [.2, 1], [.43, .32], [.66, 1], [.86, 0]]]],
+  'X': [.58, [[[0, 0], [.58, 1]], [[.58, 0], [0, 1]]]],
+  'Y': [.6, [[[0, 0], [.3, .5], [.6, 0]], [[.3, .5], [.3, 1]]]],
+  'Z': [.56, [[[0, 0], [.56, 0], [0, 1], [.56, 1]]]],
+  '0': [.56, [A_(.28, .5, .28, .5, -90, 270, 26)]],
+  '1': [.3, [[[.02, .2], [.24, 0], [.24, 1]]]],
+  '2': [.56, [[...A_(.28, .28, .27, .28, -165, 20, 12), [0, 1], [.58, 1]]]],
+  '3': [.56, [[...A_(.27, .25, .26, .24, -160, 90, 12), ...A_(.27, .74, .29, .26, -90, 160, 12)]]],
+  '4': [.6, [[[.44, 1], [.44, 0], [0, .68], [.62, .68]]]],
+  '5': [.56, [[[.54, 0], [.08, 0], [.05, .44], ...A_(.29, .68, .28, .32, -125, 150, 14)]]],
+  '6': [.56, [[[.46, 0], ...A_(.29, .69, .28, .31, -150, 210, 22)]]],
+  '7': [.56, [[[0, 0], [.58, 0], [.18, 1]]]],
+  '8': [.58, [A_(.29, .25, .23, .25, 90, 450, 18), A_(.29, .74, .29, .26, -90, 270, 20)]],
+  '9': [.56, [[...A_(.28, .3, .27, .3, 0, 360, 20), [.55, .3], [.46, 1]]]],
+  '.': [.08, [[[.04, .94], [.05, 1]]]],
+  ',': [.1, [[[.08, .9], [.02, 1.12]]]],
+  '!': [.08, [[[.04, 0], [.04, .68]], [[.04, .94], [.05, 1]]]],
+  '?': [.52, [[...A_(.26, .25, .25, .25, -170, 70, 12), [.26, .56], [.26, .72]], [[.26, .95], [.27, 1]]]],
+  '-': [.36, [[[0, .52], [.36, .52]]]],
+  ':': [.08, [[[.04, .3], [.05, .35]], [[.04, .94], [.05, 1]]]],
+  "'": [.06, [[[.03, 0], [.03, .24]]]],
+  '"': [.2, [[[.03, 0], [.03, .24]], [[.17, 0], [.17, .24]]]],
+  '<': [.48, [[[.48, .14], [0, .5], [.48, .86]]]],
+  '>': [.48, [[[0, .14], [.48, .5], [0, .86]]]],
+  '+': [.5, [[[0, .52], [.5, .52]], [[.25, .27], [.25, .77]]]],
+  '=': [.5, [[[0, .38], [.5, .38]], [[0, .66], [.5, .66]]]],
+  '/': [.46, [[[.46, 0], [0, 1]]]],
+  '%': [.66, [A_(.13, .16, .12, .15, 0, 360, 12), [[.62, 0], [.04, 1]], A_(.53, .84, .12, .15, 0, 360, 12)]],
+  '$': [.56, [[...A_(.29, .3, .26, .2, -20, -270, 10), ...A_(.29, .7, .27, .2, -90, 160, 10)], [[.29, -.06], [.29, 1.06]]]],
+  '#': [.6, [[[.2, 0], [.12, 1]], [[.48, 0], [.4, 1]], [[0, .34], [.6, .34]], [[0, .66], [.6, .66]]]],
+  '(': [.2, [A_(.4, .5, .36, .56, -150, -210, 10)]],
+  ')': [.2, [A_(-.2, .5, .36, .56, -30, 30, 10)]],
+  ' ': [.34, []],
+};
+// layout returns strokes in pixel space; x,y = top-left of caps
+function layoutText(str, x, y, cap, o = {}) {
+  const tr = o.track ?? .2, sx = o.sx ?? 1, seed = o.seed ?? 7;
+  const s = String(str).toUpperCase();
+  let w = 0; for (const ch of s) w += ((GLY[ch] || GLY['?'])[0] + tr) * cap * sx; w -= tr * cap * sx;
+  let x0 = o.align === 'center' ? x - w / 2 : o.align === 'right' ? x - w : x;
+  const strokes = []; let gi = 0;
+  for (const ch of s) {
+    const g = GLY[ch] || GLY['?'];
+    const r = mulberry32(seed * 131 + gi * 17);
+    const dy = (r() - .5) * cap * (o.bounce ?? .06), rot = (r() - .5) * (o.tilt ?? .06);
+    const cx = x0 + g[0] * cap * sx / 2, cy = y + cap / 2;
+    for (const st of g[1]) {
+      const pts = st.map(([px, py]) => {
+        let X = x0 + px * cap * sx, Y = y + py * cap + dy;
+        const ddx = X - cx, ddy = Y - cy;
+        return [cx + ddx * Math.cos(rot) - ddy * Math.sin(rot), cy + ddx * Math.sin(rot) + ddy * Math.cos(rot)];
+      });
+      strokes.push({ pts: jitterPts(dense(pts, Math.max(3, cap / 7)), seed * 977 + strokes.length, cap * (o.wob ?? .025)), gi });
+    }
+    x0 += (g[0] + tr) * cap * sx; gi++;
+  }
+  return { strokes, w, h: cap, x: o.align === 'center' ? x - w / 2 : o.align === 'right' ? x - w : x, y };
+}
+// draw lettering; prog in [0,1] draws strokes in order (pen order). Returns {tip, box}
+function letters(c, str, x, y, cap, o = {}) {
+  const L = layoutText(str, x, y, cap, o);
+  const lw = o.lw ?? cap * .12, col = o.color ?? '#1b1b1b';
+  const prog = o.prog ?? 1;
+  const lens = L.strokes.map(s => polyLen(s.pts) + cap * .25);
+  const total = lens.reduce((a, b) => a + b, 0);
+  let budget = prog * total, tip = null;
+  const draw = (pass) => {
+    let b = budget;
+    for (let i = 0; i < L.strokes.length && b > 0; i++) {
+      const u = clamp(b / lens[i]); const p = partial(L.strokes[i].pts, u);
+      if (pass === 'shadow' && o.shadow) { c.save(); c.translate(o.shadow.dx, o.shadow.dy); ink(c, p, lw + (o.outline ? o.outline.lw * 2 : 0), o.shadow.color); c.restore(); }
+      if (pass === 'outline' && o.outline) ink(c, p, lw + o.outline.lw * 2, o.outline.color);
+      if (pass === 'fill') { ink(c, p, lw, col); if (u < 1) tip = p[p.length - 1]; }
+      b -= lens[i];
+    }
+  };
+  c.save(); if (o.alpha !== undefined) c.globalAlpha = o.alpha;
+  if (o.shadow) draw('shadow'); if (o.outline) draw('outline'); draw('fill');
+  c.restore();
+  if (prog > 0) TEXTS.push({ text: String(str), x: L.x, y: L.y, w: L.w, h: L.h });
+  return { tip: tip || (L.strokes.length ? L.strokes[L.strokes.length - 1].pts.slice(-1)[0] : [x, y]), box: L };
+}
+const textWidth = (str, cap, o = {}) => layoutText(str, 0, 0, cap, o).w;
+
+// ---- stick-figure rig ----
+// units: torso 1.0; hands/feet given relative to hip in units, +x = facing direction
+const POSE = {
+  stand: { lean: 0, lh: [-.16, .14], rh: [.16, .14], lf: [-.16, 1.16], rf: [.16, 1.16], tilt: 0 },
+  point: { lean: -.04, lh: [-.14, .12], rh: [1.05, -.95], lf: [-.2, 1.16], rf: [.18, 1.16], tilt: -.05 },
+  present: { lean: -.06, lh: [-.15, .1], rh: [.85, -.35], lf: [-.2, 1.16], rf: [.2, 1.16], tilt: -.08 },
+  shrug: { lean: 0, lh: [-.62, -.72], rh: [.62, -.72], lf: [-.18, 1.16], rf: [.18, 1.16], tilt: .12 },
+  cheer: { lean: -.05, lh: [-.5, -1.75], rh: [.5, -1.75], lf: [-.3, 1.14], rf: [.3, 1.14], tilt: -.1 },
+  panic: { lean: -.12, lh: [-.35, -1.5], rh: [.42, -1.62], lf: [-.42, 1.12], rf: [.36, 1.14], tilt: .1 },
+  think: { lean: .02, lh: [.12, -.3], rh: [.2, -1.18], lf: [-.14, 1.16], rf: [.2, 1.16], tilt: .14 },
+  slump: { lean: .32, lh: [.25, .35], rh: [.38, .4], lf: [-.12, 1.16], rf: [.22, 1.16], tilt: .3 },
+  type: { lean: .14, lh: [.62, -.22], rh: [.82, -.2], lf: [.55, .55], rf: [.7, .6], tilt: .1 },
+  sit: { lean: -.02, lh: [.3, -.05], rh: [.45, -.02], lf: [.6, .62], rf: [.74, .64], tilt: 0 },
+  push: { lean: .42, lh: [.8, -.55], rh: [.78, -.42], lf: [-.62, 1.06], rf: [.22, 1.16], tilt: .1 },
+  hold: { lean: 0, lh: [.42, -.38], rh: [.6, -.4], lf: [-.18, 1.16], rf: [.18, 1.16], tilt: 0 },
+  wave: { lean: 0, lh: [-.15, .12], rh: [.55, -1.45], lf: [-.18, 1.16], rf: [.18, 1.16], tilt: -.08 },
+  crouch: { lean: .3, lh: [.45, .2], rh: [.6, .15], lf: [-.35, .7], rf: [.35, .72], tilt: 0, drop: .38 },
+  facepalm: { lean: .08, lh: [-.1, .12], rh: [.2, -1.36], lf: [-.16, 1.16], rf: [.16, 1.16], tilt: .25 },
+};
+function poseMix(a, b, u) { return mix(POSE[a] || a, POSE[b] || b, u); }
+
+// procedural walk/run (feet never slide when hip moves at speed = stride/period)
+function gait(phase, o = {}) {
+  const S = o.stride ?? .7, lift = o.lift ?? .22, arm = o.arm ?? .38, run = o.run ?? 0;
+  const foot = (off) => {
+    const p = ((phase + off) % 1 + 1) % 1;
+    if (p < .5) return [lerp(S / 2, -S / 2, p / .5), 1.16];
+    const u = (p - .5) / .5; return [lerp(-S / 2, S / 2, E.sine(u)), 1.16 - lift * Math.sin(Math.PI * u)];
+  };
+  const sw = Math.sin(phase * Math.PI * 2);
+  return {
+    lean: .06 + run * .22, tilt: .02 + run * .05,
+    lf: foot(0), rf: foot(.5),
+    lh: [sw * arm * (1 + run), .08 - run * .45 - Math.abs(sw) * .05 * (1 + run)],
+    rh: [-sw * arm * (1 + run), .08 - run * .45 - Math.abs(sw) * .05 * (1 + run)],
+    bob: -Math.abs(Math.cos(phase * Math.PI * 2)) * .05 * (1 + run),
+  };
+}
+
+// fig: {x,y (ground contact under hip), s (px per unit), dir, pose, face, ink, lw, headR, headFill, bodyColor, hand:'dot'|'glove'|'none', props}
+function drawFigure(c, f) {
+  const s = f.s, d = f.dir || 1, P = f.pose, col = f.ink || '#1b1b1b', lw = f.lw || s * .07;
+  const bodyCol = f.bodyColor || col;
+  const hipY = f.y - 1.16 * s + ((P.drop || 0) + (P.bob || 0)) * s;
+  const hip = [f.x, hipY];
+  const lean = P.lean || 0;
+  const neck = [hip[0] + Math.sin(lean) * d * s, hip[1] - Math.cos(lean) * s];
+  const sh = [lerp(hip[0], neck[0], .9), lerp(hip[1], neck[1], .9)];
+  const hr = (f.headR || .3) * s;
+  const tilt = (P.tilt || 0) + lean * .5;
+  const head = [neck[0] + Math.sin(tilt) * d * (hr + s * .05), neck[1] - Math.cos(tilt) * (hr + s * .05)];
+  const W2 = (p) => [hip[0] + p[0] * d * s, hip[1] + p[1] * s];
+  const seed = f.seed || 3, amp = f.wobble ?? 0;
+  const out = { hip, neck, head, hr, hands: {}, feet: {} };
+  const limb = (from, tgt, l1, l2, bend, key, isLeg) => {
+    const T = W2(tgt); const r = ik2(from[0], from[1], T[0], T[1], l1 * s, l2 * s, bend * d);
+    ink(c, [from, [r.jx, r.jy], [r.ex, r.ey]], lw, bodyCol, seed + key.length * 7, amp);
+    (isLeg ? out.feet : out.hands)[key] = [r.ex, r.ey]; return r;
+  };
+  // legs (knees bend forward), torso, arms (elbows bend back/down)
+  limb(hip, P.lf, .6, .6, -1, 'l', true);
+  limb(hip, P.rf, .6, .6, -1, 'r', true);
+  ink(c, [hip, [lerp(hip[0], neck[0], .5) + (f.curve || 0) * s, lerp(hip[1], neck[1], .5)], neck], lw, bodyCol, seed + 11, amp);
+  limb(sh, P.lh, .56, .52, 1, 'l', false);
+  limb(sh, P.rh, .56, .52, 1, 'r', false);
+  // feet & hands
+  for (const k of ['l', 'r']) {
+    const p = out.feet[k];
+    if (f.feet !== 'none') { c.save(); c.fillStyle = bodyCol; c.beginPath(); c.ellipse(p[0] + d * s * .06, p[1], s * .1, s * .045, 0, 0, Math.PI * 2); c.fill(); c.restore(); }
+    const h = out.hands[k];
+    if (f.hand === 'glove') { c.save(); c.fillStyle = f.gloveFill || '#fff'; c.strokeStyle = col; c.lineWidth = lw * .55; c.beginPath(); c.arc(h[0], h[1], s * .1, 0, Math.PI * 2); c.fill(); c.stroke(); c.restore(); }
+    else if (f.hand !== 'none') { c.save(); c.fillStyle = bodyCol; c.beginPath(); c.ellipse(h[0], h[1], s * .065, s * .05, 0, 0, Math.PI * 2); c.fill(); c.restore(); }
+  }
+  // head
+  c.save();
+  c.fillStyle = f.headFill || '#fff'; c.strokeStyle = col; c.lineWidth = f.headLw || lw;
+  c.beginPath(); c.ellipse(head[0], head[1], hr, hr * (f.headSquash || 1), 0, 0, Math.PI * 2); c.fill(); c.stroke();
+  c.restore();
+  if (f.decor) f.decor(c, out, f);
+  if (f.face !== null) drawFace(c, head[0], head[1], hr, d, f.face || {}, col);
+  return out;
+}
+// face: {look:[x,y], eyes:'dot'|'wide'|'squint'|'closed'|'x', brow:-1..1 (angry->worried), mouth:'flat'|'smile'|'grin'|'frown'|'o'|'open'|'wavy'|'teeth', open:0..1, blush, sweat, tear}
+function drawFace(c, x, y, r, d, F, col) {
+  const lk = F.look || [0, 0], side = F.side ?? .35; // side: 0 front .. 1 profile
+  const ex = r * .34, ey = -r * .12, cx = x + d * r * side * .45 + lk[0] * r * .12, cy = y + lk[1] * r * .1;
+  const eyeW = r * (F.eyeSize || .1);
+  c.save(); c.fillStyle = col; c.strokeStyle = col; c.lineCap = 'round'; c.lineWidth = Math.max(2, r * .07);
+  const eyes = [[cx - ex * (1 - side * .5), cy + ey], [cx + ex * (1 - side * .3), cy + ey]];
+  for (const [i, [qx, qy]] of eyes.entries()) {
+    const kind = F.eyes || 'dot';
+    if (kind === 'closed') { c.beginPath(); c.arc(qx, qy, eyeW * 1.2, .15 * Math.PI, .85 * Math.PI); c.stroke(); }
+    else if (kind === 'x') { const k = eyeW; c.beginPath(); c.moveTo(qx - k, qy - k); c.lineTo(qx + k, qy + k); c.moveTo(qx + k, qy - k); c.lineTo(qx - k, qy + k); c.stroke(); }
+    else if (kind === 'wide') { c.save(); c.fillStyle = '#fff'; c.beginPath(); c.ellipse(qx, qy, eyeW * 2.1, eyeW * 2.6, 0, 0, Math.PI * 2); c.fill(); c.stroke(); c.restore(); c.beginPath(); c.arc(qx + lk[0] * eyeW, qy + lk[1] * eyeW, eyeW * .8, 0, Math.PI * 2); c.fill(); }
+    else if (kind === 'squint') { c.beginPath(); c.moveTo(qx - eyeW * 1.4, qy); c.lineTo(qx + eyeW * 1.4, qy + (i ? -1 : 1) * eyeW * .3); c.stroke(); }
+    else { c.beginPath(); c.ellipse(qx, qy, eyeW * .85, eyeW * 1.25, 0, 0, Math.PI * 2); c.fill(); }
+  }
+  if (F.brow !== undefined) {
+    const b = F.brow; // -1 angry (inner down), +1 worried (inner up)
+    for (const [i, [qx, qy]] of eyes.entries()) {
+      const sgn = i ? 1 : -1, by = qy - eyeW * 3.2;
+      c.beginPath(); c.moveTo(qx + sgn * eyeW * 1.9, by - b * -eyeW * .2); c.lineTo(qx - sgn * eyeW * 1.2, by + b * -eyeW * 1.4 + (F.raise || 0) * -eyeW * 2); c.stroke();
+    }
+  }
+  const mx = cx + d * r * side * .1, my = y + r * .38, mw = r * .3, op = F.open ?? 0;
+  const m = F.mouth || 'flat';
+  c.lineWidth = Math.max(2, r * .07);
+  if (op > .05 || m === 'open' || m === 'o') {
+    const oh = r * (m === 'o' ? .16 : .06 + .26 * Math.max(op, m === 'open' ? .7 : 0));
+    const ow = m === 'o' ? r * .12 : mw * (.7 + .3 * op);
+    c.beginPath(); c.ellipse(mx, my + oh * .3, ow, oh, 0, 0, Math.PI * 2); c.fillStyle = F.mouthFill || '#3a1816'; c.fill(); c.stroke();
+    if (oh > r * .12 && F.tongue !== false) { c.fillStyle = '#e0605a'; c.beginPath(); c.ellipse(mx, my + oh * .85, ow * .55, oh * .3, 0, Math.PI, 0); c.fill(); }
+  } else if (m === 'smile' || m === 'grin') {
+    c.beginPath(); c.arc(mx, my - mw * .7, mw * (m === 'grin' ? 1.15 : .9), .2 * Math.PI, .8 * Math.PI); if (m === 'grin') { c.closePath(); c.fillStyle = '#fff'; c.fill(); } c.stroke();
+  } else if (m === 'frown') {
+    c.beginPath(); c.arc(mx, my + mw * .9, mw * .8, 1.22 * Math.PI, 1.78 * Math.PI); c.stroke();
+  } else if (m === 'wavy') {
+    c.beginPath(); for (let i = 0; i <= 12; i++) { const u = i / 12; c.lineTo(mx - mw + 2 * mw * u, my + Math.sin(u * Math.PI * 3) * r * .05); } c.stroke();
+  } else if (m === 'teeth') {
+    c.save(); c.fillStyle = '#fff'; c.beginPath(); c.rect(mx - mw, my - r * .06, mw * 2, r * .14); c.fill(); c.stroke(); c.beginPath(); c.moveTo(mx - mw, my + r * .01); c.lineTo(mx + mw, my + r * .01); c.stroke(); c.restore();
+  } else { c.beginPath(); c.moveTo(mx - mw * .8, my); c.lineTo(mx + mw * .8, my); c.stroke(); }
+  if (F.sweat) { c.fillStyle = '#7fc4ec'; c.beginPath(); const sx = x - d * r * .95, sy = y - r * .35; c.moveTo(sx, sy - r * .2); c.quadraticCurveTo(sx + r * .12, sy + r * .05, sx, sy + r * .07); c.quadraticCurveTo(sx - r * .12, sy + r * .05, sx, sy - r * .2); c.fill(); }
+  if (F.blush) { c.fillStyle = 'rgba(232,90,80,.35)'; for (const [qx, qy] of eyes) { c.beginPath(); c.ellipse(qx, qy + r * .3, r * .13, r * .07, 0, 0, Math.PI * 2); c.fill(); } }
+  c.restore();
+}
+
+// arrow with hand-drawn head, drawn to fraction u
+function arrow(c, pts, u, w, col, seed = 5) {
+  const p = partial(dense(pts, 8), u); ink(c, p, w, col, seed, w * .25);
+  if (u > .97 && p.length > 1) {
+    const a = p[p.length - 1], b = p[Math.max(0, p.length - 4)], ang = Math.atan2(a[1] - b[1], a[0] - b[0]), k = w * 4.2;
+    ink(c, [[a[0] - Math.cos(ang - .5) * k, a[1] - Math.sin(ang - .5) * k], a, [a[0] - Math.cos(ang + .5) * k, a[1] - Math.sin(ang + .5) * k]], w, col);
+  }
+}
+function curve(p0, p1, bend, n = 24) { // quadratic arc from p0 to p1, bend = perpendicular offset fraction
+  const mx = (p0[0] + p1[0]) / 2, my = (p0[1] + p1[1]) / 2, dx = p1[0] - p0[0], dy = p1[1] - p0[1];
+  const cx = mx - dy * bend, cy = my + dx * bend, o = [];
+  for (let i = 0; i <= n; i++) { const u = i / n; o.push([(1 - u) * (1 - u) * p0[0] + 2 * u * (1 - u) * cx + u * u * p1[0], (1 - u) * (1 - u) * p0[1] + 2 * u * (1 - u) * cy + u * u * p1[1]]); }
+  return o;
+}
+function grainCanvas(w, h, seed, alpha = .05, dark = true) {
+  const g = document.createElement('canvas'); g.width = w; g.height = h; const gc = g.getContext('2d');
+  const r = mulberry32(seed); const img = gc.createImageData(w, h);
+  for (let i = 0; i < img.data.length; i += 4) { const v = dark ? 0 : 255; img.data[i] = img.data[i + 1] = img.data[i + 2] = v; img.data[i + 3] = r() * 255 * alpha; }
+  gc.putImageData(img, 0, 0); return g;
+}
+
+function boot(S) {
+  const scene = {
+    duration: S.duration, fps: S.fps || 30, width: W, height: H,
+    renderAt(t) { TEXTS = []; t = clamp(t, 0, S.duration - 1e-6); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; S.render(t); },
+    events: S.events || [],
+    texts(t) { this.renderAt(t); return TEXTS.slice(); },
+    ready: S.ready || (document.fonts ? document.fonts.ready.then(() => true) : Promise.resolve(true)),
+  };
+  if (S.extra) Object.assign(scene, S.extra);
+  window.__scene = scene;
+  if (!CAPTURE) {
+    let t0 = null;
+    const loop = ts => { if (t0 === null) t0 = ts; scene.renderAt(((ts - t0) / 1000) % S.duration); requestAnimationFrame(loop); };
+    requestAnimationFrame(loop);
+  } else scene.renderAt(0);
+}
+// ===== end stick-core =====
+
+// ===== stickman-desktop-action-style sample: "Do not drag me to the bin" (14 s, wordless) =====
+const PAL = { sky0: '#191732', sky1: '#3E2C6E', sky2: '#FF8A5B', mtn: '#2A2050', mtn2: '#1E1840', bar: '#12111F', win: '#F8F5FF', title: '#E4DEF5', ink: '#14121F', close: '#FF5724', body: '#FF6A2B', scarf: '#10E6DC', sel: '#346CFA', gold: '#FFBD54', white: '#FFFFFF' };
+const DUR = 14, FPS = 30, G = 2600;
+const P = PORTRAIT;
+const WIN = P ? { x0: 140, y0: 760, x1: 940, y1: 1400 } : { x0: 560, y0: 190, x1: 1360, y1: 760 };
+const TB = P ? 1790 : 1010, BIN = P ? [860, TB - 6] : [1700, TB - 6], S = P ? 82 : 70, TH = 56;
+const sitX = P ? 520 : 900, closeX = WIN.x1 - 34;
+// ---- selection drag path (cursor owns the box; box owns the figure) ----
+const SEL0 = [sitX - 70, WIN.y0 - 190, sitX + 80, WIN.y0 + 40];
+const dragTo = P ? [BIN[0] - 120, TB - 520] : [BIN[0] - 260, TB - 420];
+function dragOff(t) { const u = E.io(inv(2.5, 4.4, t)); return [(dragTo[0] - SEL0[0]) * u, (dragTo[1] - SEL0[1]) * u - Math.sin(Math.PI * u) * 120]; }
+function ballistic(p0, v0, dt, floor) { // returns [x, y, landedAt or null]
+  const tl = (v0[1] + Math.sqrt(v0[1] * v0[1] + 2 * G * (floor - p0[1]))) / G;
+  if (dt >= tl) return [p0[0] + v0[0] * tl, floor, tl];
+  return [p0[0] + v0[0] * dt, p0[1] + v0[1] * dt + .5 * G * dt * dt, null];
+}
+const KICK1 = 4.45, LEAP = 6.55, KICK2 = 8.3, THROW = 9.85;
+const leapFrom = [P ? 200 : 640, TB], leapTo = [P ? 330 : 820, WIN.y0];
+const leapT = .8, leapV = [(leapTo[0] - leapFrom[0]) / leapT, (leapTo[1] - leapFrom[1] - .5 * G * leapT * leapT) / leapT];
+// figure state: ground point (x,y), pose, facing
+function fig(t) {
+  if (t < KICK1) {
+    if (t < 1.6) { const sw = Math.sin(t * 5) * .15; return { x: sitX, y: WIN.y0 + 1.16 * S, dir: 1, pose: { ...POSE.sit, lf: [.35 + sw, .95], rf: [.5 - sw, .9], lh: [-.35, .05], rh: [.4, .02], lean: -.05 } }; }
+    const o = t >= 2.5 ? dragOff(t) : [0, 0], k = Math.sin(t * 22) * .25;
+    const pose = t < 2.0 ? mix(POSE.sit, POSE.panic, seg(t, 1.6, 1.9, E.back)) : { ...POSE.panic, lf: [-.35 + k, 1.0], rf: [.35 - k, 1.0], lh: [-.5 - k, -1.5], rh: [.5 + k, -1.6] };
+    return { x: sitX + o[0], y: WIN.y0 - 30 + 1.16 * S - 60 + o[1] + (t < 2.0 ? lerp(90, 0, seg(t, 1.6, 2.0)) : 0), dir: -1, pose };
+  }
+  const p0 = [sitX + dragOff(KICK1)[0], WIN.y0 - 90 + 1.16 * S + dragOff(KICK1)[1]];
+  if (t < 5.35) { const [x, y, land] = ballistic(p0, [-420, -700], t - KICK1, TB);
+    if (land === null) return { x, y, dir: -1, pose: { ...POSE.cheer, lf: [-.3, .7], rf: [.45, .9], lean: -.3, tilt: -.3 } };
+    const lt = t - KICK1 - land; return { x, y: TB, dir: -1, pose: mix(POSE.crouch, POSE.stand, seg(lt, .1, .35)) }; }
+  if (t < LEAP) { // run left along the taskbar, cursor chasing
+    const [lx] = ballistic(p0, [-420, -700], 9, TB); const u = inv(5.35, LEAP, t);
+    const x = lerp(lx, leapFrom[0], E.io(u)); const dist = Math.abs(x - lx) / S;
+    return { x, y: TB, dir: -1, pose: gait(dist / 1.5, { run: 1, stride: 1.5, lift: .35 }) };
+  }
+  if (t < LEAP + leapT) { const dt = t - LEAP; return { x: leapFrom[0] + leapV[0] * dt, y: leapFrom[1] + leapV[1] * dt + .5 * G * dt * dt, dir: 1, pose: { ...POSE.cheer, lf: [-.5, .65], rf: [.5, .85], lean: .3 } }; }
+  if (t < KICK2) { const u = inv(LEAP + leapT + .15, KICK2 - .1, t), x = lerp(leapTo[0], closeX - S * 1.1, E.io(u)); const land = seg(t, LEAP + leapT, LEAP + leapT + .2);
+    return { x, y: WIN.y0, dir: 1, pose: t < LEAP + leapT + .15 ? mix(POSE.crouch, POSE.stand, land) : t > KICK2 - .12 ? { ...POSE.stand, rf: [.9, .35], lean: -.25, lh: [-.6, -.6], rh: [-.3, -.2] } : gait(Math.abs(x - leapTo[0]) / S / 1.4, { run: 1, stride: 1.4 }) }; }
+  const pk = [closeX - S * 1.1, WIN.y0];
+  if (t < 9.4) { const [x, y, land] = ballistic(pk, [-150, -500], t - KICK2, TB);
+    if (land === null) return { x, y, dir: 1, pose: { ...POSE.panic, lf: [-.3, .8], rf: [.3, .9] } };
+    return { x, y: TB, dir: 1, pose: mix(POSE.crouch, POSE.stand, seg(t - KICK2 - land, .1, .4)) }; }
+  const [gx] = ballistic(pk, [-150, -500], 9, TB);
+  if (t < 11.0) { // pick up a shard and throw it at the cursor
+    const pick = seg(t, 9.4, 9.65), wind = seg(t, 9.65, THROW), rel = seg(t, THROW, THROW + .2);
+    let pose = mix(POSE.stand, POSE.crouch, pick * (1 - wind));
+    pose = mix(pose, { ...POSE.stand, rh: [-.7, -1.2], lh: [.5, -.4], lean: -.15 }, wind);
+    pose = mix(pose, { ...POSE.stand, rh: [1.05, -.7], lh: [-.5, .0], lean: .25, rf: [.4, 1.16], lf: [-.5, 1.16] }, rel);
+    return { x: gx, y: TB, dir: 1, pose };
+  }
+  if (t < 12.6) { const u = inv(11.0, 12.4, t), x = lerp(gx, BIN[0] - S * .9, E.io(u)); return { x, y: TB, dir: 1, pose: t < 12.4 ? gait(Math.abs(x - gx) / S / .9, { stride: .9 }) : POSE.stand }; }
+  // hop onto the bin lid and sit, dust hands
+  const hop = seg(t, 12.6, 12.95), x = lerp(BIN[0] - S * .9, BIN[0], hop), y = lerp(TB, BIN[1] - 128, hop) - Math.sin(Math.PI * hop) * 90;
+  const dust = Math.sin(t * 26) * .12 * seg(t, 13.1, 13.3) * (1 - seg(t, 13.7, 13.9));
+  return { x, y: y + (hop >= 1 ? .5 * S : 0), dir: -1, pose: hop < 1 ? POSE.cheer : { ...POSE.sit, lf: [.45, .7], rf: [.6, .72], lh: [.4 + dust, -.45], rh: [.48 - dust, -.4] } };
+}
+// ---- cursor ----
+function cursor(t) {
+  if (t < 1.0) return { p: [lerp(W + 80, SEL0[0], E.out(inv(.3, 1.0, t))), lerp(SEL0[1] - 200, SEL0[1], E.out(inv(.3, 1.0, t)))], down: false };
+  if (t < 1.6) { const u = E.io(inv(1.0, 1.5, t)); return { p: [lerp(SEL0[0], SEL0[2], u), lerp(SEL0[1], SEL0[3], u)], down: true, marquee: u }; }
+  if (t < KICK1) { const o = dragOff(t); return { p: [SEL0[2] + o[0], SEL0[3] + o[1]], down: t >= 2.4 }; }
+  const f = fig(t);
+  if (t < KICK2) { const lagT = t - .45, fl = fig(Math.max(KICK1, lagT)); return { p: [fl.x + 140, Math.min(TB - 60, fl.y - 220)], down: false }; }
+  if (t < THROW + .35) { const u = E.io(inv(KICK2, 9.7, t)); return { p: [lerp(closeX, (P ? 760 : 1250), u), lerp(WIN.y0, TB - 330, u)], down: false }; }
+  const ft = t - THROW - .35; // hit: spin, shrink and fall
+  const [x, y] = ballistic([P ? 760 : 1250, TB - 330], [260, -600], ft, TB - 20);
+  return { p: [x, y], down: false, spin: ft * 9, scale: lerp(1, .45, clamp(ft / .8)) };
+}
+function drawCursor(c) {
+  ctx.save(); ctx.translate(c.p[0], c.p[1]); ctx.rotate(c.spin || 0); const k = (c.scale || 1) * (c.down ? 2.1 : 2.3); ctx.scale(k, k);
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, 26); ctx.lineTo(7, 20); ctx.lineTo(12, 31); ctx.lineTo(16, 29); ctx.lineTo(11, 18); ctx.lineTo(19, 18); ctx.closePath();
+  ctx.fillStyle = PAL.white; ctx.fill(); ctx.lineWidth = 1.8; ctx.strokeStyle = PAL.ink; ctx.stroke(); ctx.restore();
+}
+// ---- shards with seeded ballistics (fixed-step integration from impact, so frames are pure f(t)) ----
+const SHARDS = (() => {
+  const r = mulberry32(2024), out = [], nx = 6, ny = 5, w = (WIN.x1 - WIN.x0) / nx, h = (WIN.y1 - WIN.y0) / ny;
+  const jit = (i, j) => { const q = mulberry32(i * 31 + j * 7 + 5); return [WIN.x0 + i * w + (i > 0 && i < nx ? (q() - .5) * w * .5 : 0), WIN.y0 + j * h + (j > 0 && j < ny ? (q() - .5) * h * .5 : 0)]; };
+  for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) {
+    const poly = [jit(i, j), jit(i + 1, j), jit(i + 1, j + 1), jit(i, j + 1)], cx = poly.reduce((a, p) => a + p[0], 0) / 4, cy = poly.reduce((a, p) => a + p[1], 0) / 4;
+    const dx = cx - closeX, dy = cy - WIN.y0, d = Math.hypot(dx, dy) + 60;
+    out.push({ poly: poly.map(([x, y]) => [x - cx, y - cy]), c: [cx, cy], v: [dx / d * 900 + (r() - .5) * 500, dy / d * 500 - 500 - r() * 600], w: (r() - .5) * 14, title: j === 0, delay: d / 4000 });
+  }
+  return out;
+})();
+function shardState(sd, t) {
+  let x = sd.c[0], y = sd.c[1], vx = sd.v[0], vy = sd.v[1], a = 0, w = sd.w; const dt = 1 / 120;
+  const T = Math.min(2.5, Math.max(0, t - KICK2 - .05 - sd.delay)); // shards rest by 2.5 s: cap the cost
+  for (let k = 0; k < T / dt; k++) {
+    vy += G * dt; x += vx * dt; y += vy * dt; a += w * dt;
+    if (y > TB - 12) { y = TB - 12; if (Math.abs(vy) > 120) { vy = -vy * .32; vx *= .7; w *= .6; } else { vy = 0; vx *= .9; w *= .8; } }
+  }
+  return { x, y, a };
+}
+function wallpaper() {
+  const g = ctx.createLinearGradient(0, 0, 0, TB); g.addColorStop(0, PAL.sky0); g.addColorStop(.55, PAL.sky1); g.addColorStop(1, PAL.sky2);
+  ctx.fillStyle = g; ctx.fillRect(-200, -200, W + 400, H + 400);
+  const ridge = (base, amp, col, seed) => { const r = mulberry32(seed); ctx.fillStyle = col; ctx.beginPath(); ctx.moveTo(-200, TB); for (let x = -200; x <= W + 200; x += 80) ctx.lineTo(x, base - r() * amp); ctx.lineTo(W + 200, TB); ctx.fill(); };
+  ridge(TB - 160, 220, PAL.mtn, 5); ridge(TB - 60, 120, PAL.mtn2, 9);
+  // desktop icons
+  for (let k = 0; k < 3; k++) { const x = 60 + (P ? 0 : 0), y = (P ? 180 : 80) + k * 130; ctx.fillStyle = [PAL.gold, PAL.scarf, '#9C8CFF'][k]; ctx.fillRect(x, y, 70, 56); ctx.fillStyle = 'rgba(255,255,255,.75)'; ctx.fillRect(x + 4, y + 66, 62, 8); }
+}
+function windowFrame(t) {
+  if (t >= KICK2 + .05) return;
+  const crack = seg(t, KICK2 - .02, KICK2 + .05);
+  ctx.save(); ctx.fillStyle = 'rgba(0,0,0,.3)'; ctx.fillRect(WIN.x0 + 14, WIN.y0 + 18, WIN.x1 - WIN.x0, WIN.y1 - WIN.y0);
+  ctx.fillStyle = PAL.win; ctx.fillRect(WIN.x0, WIN.y0, WIN.x1 - WIN.x0, WIN.y1 - WIN.y0);
+  ctx.fillStyle = PAL.title; ctx.fillRect(WIN.x0, WIN.y0, WIN.x1 - WIN.x0, TH);
+  ctx.fillStyle = PAL.close; ctx.fillRect(WIN.x1 - 64, WIN.y0, 64, TH); ink(ctx, [[closeX - 12, WIN.y0 + 16], [closeX + 12, WIN.y0 + 40]], 5, PAL.white); ink(ctx, [[closeX + 12, WIN.y0 + 16], [closeX - 12, WIN.y0 + 40]], 5, PAL.white);
+  letters(ctx, 'SKETCH.TXT', WIN.x0 + 24, WIN.y0 + 17, 22, { lw: 3.2, color: PAL.ink, seed: 2, wob: .005, tilt: .005, bounce: 0 });
+  ctx.strokeStyle = PAL.ink; ctx.lineWidth = 4; ctx.strokeRect(WIN.x0, WIN.y0, WIN.x1 - WIN.x0, WIN.y1 - WIN.y0);
+  for (let k = 0; k < 7; k++) { const y = WIN.y0 + TH + 40 + k * 52; if (y > WIN.y1 - 30) break; ctx.fillStyle = 'rgba(20,18,31,.14)'; ctx.fillRect(WIN.x0 + 30, y, (WIN.x1 - WIN.x0 - 60) * (.4 + .5 * rnd(k + 3)), 14); }
+  if (crack > 0) for (let k = 0; k < 9; k++) { const a = k * .7 + .3, L = 80 + 400 * crack * rnd(k); ink(ctx, [[closeX, WIN.y0 + 28], [closeX + Math.cos(a + Math.PI * .5) * L * .5, WIN.y0 + 28 + Math.abs(Math.sin(a)) * L * .5], [closeX + Math.cos(a + Math.PI * .5) * L, WIN.y0 + 28 + Math.abs(Math.sin(a)) * L]], 3, PAL.ink, k); }
+  ctx.restore();
+}
+function shards(t) {
+  if (t < KICK2 + .05) return;
+  for (const sd of SHARDS) {
+    const st = shardState(sd, t), k = lerp(1, .5, seg(t, KICK2 + .1, KICK2 + .9)); ctx.save(); ctx.translate(st.x, st.y + (1 - k) * 30 * (st.y > TB - 40 ? 1 : 0)); ctx.rotate(st.a); ctx.scale(k, k);
+    ctx.beginPath(); sd.poly.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); ctx.closePath();
+    ctx.fillStyle = sd.title ? PAL.title : PAL.win; ctx.fill(); ctx.strokeStyle = PAL.ink; ctx.lineWidth = 3; ctx.stroke(); ctx.restore();
+  }
+}
+function impact(p, t, t0, col) { // white core + ring + sparks (seeded)
+  const dt = t - t0; if (dt < 0 || dt > .45) return;
+  ctx.save(); ctx.globalAlpha = 1 - dt / .45;
+  ctx.fillStyle = PAL.white; ctx.beginPath(); ctx.arc(p[0], p[1], 40 * (1 - dt / .45) + 6, 0, 7); ctx.fill();
+  ctx.strokeStyle = col; ctx.lineWidth = 6; ctx.beginPath(); ctx.arc(p[0], p[1], 30 + dt * 500, 0, 7); ctx.stroke();
+  const r = mulberry32(Math.floor(t0 * 100)); for (let k = 0; k < 10; k++) { const a = r() * 6.28, v = 500 + r() * 700, x = p[0] + Math.cos(a) * v * dt, y = p[1] + Math.sin(a) * v * dt + .5 * G * dt * dt; ink(ctx, [[x, y], [x - Math.cos(a) * 18, y - Math.sin(a) * 18]], 4, col); }
+  ctx.restore();
+}
+function taskbar() {
+  ctx.fillStyle = PAL.bar; ctx.fillRect(-200, TB, W + 400, H - TB + 200);
+  ctx.fillStyle = '#2C2A44'; for (let k = 0; k < 5; k++) ctx.fillRect(40 + k * 80, TB + 18, 52, H - TB - 36 > 40 ? 40 : H - TB - 36);
+  // recycle bin icon on the desktop
+  const [bx, by] = BIN; ctx.fillStyle = '#C9D3E6'; ctx.strokeStyle = PAL.ink; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(bx - 50, by - 120); ctx.lineTo(bx + 50, by - 120); ctx.lineTo(bx + 40, by); ctx.lineTo(bx - 40, by); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#AEB9CF'; ctx.fillRect(bx - 58, by - 136, 116, 18); ctx.strokeRect(bx - 58, by - 136, 116, 18);
+  for (const k of [-20, 0, 20]) ink(ctx, [[bx + k, by - 100], [bx + k * .8, by - 18]], 4, '#7F8AA6');
+}
+function scarf(t, out, f) {
+  const a = fig(Math.max(0, t - .08)), vx = (f.x - a.x) / .08, vy = (f.y - a.y) / .08;
+  const n = out.neck, flow = Math.atan2(-vy - 120, -vx - 60 * (f.dir || 1));
+  const L = S * .9, wav = Math.sin(t * 18) * .35;
+  const p1 = [n[0] + Math.cos(flow + wav * .5) * L * .5, n[1] + Math.sin(flow + wav * .5) * L * .5], p2 = [p1[0] + Math.cos(flow - wav) * L * .55, p1[1] + Math.sin(flow - wav) * L * .55];
+  ink(ctx, [n, p1, p2], S * .14, PAL.scarf);
+}
+boot({
+  duration: DUR, fps: FPS,
+  render(t) {
+    const shake = t > KICK2 && t < KICK2 + .5 ? (1 - (t - KICK2) / .5) * 16 : t > KICK1 && t < KICK1 + .25 ? 6 : 0;
+    const r = mulberry32(Math.floor(t * FPS) + 9);
+    const z = 1 + .06 * Math.exp(-6 * Math.max(0, t - KICK2)) * (t > KICK2 ? 1 : 0) + .04 * Math.exp(-6 * Math.max(0, t - THROW - .35)) * (t > THROW + .35 ? 1 : 0);
+    ctx.save(); ctx.translate(W / 2 + (r() - .5) * shake, H / 2 + (r() - .5) * shake); ctx.scale(z, z); ctx.translate(-W / 2, -H / 2);
+    wallpaper(); windowFrame(t); taskbar(); shards(t);
+    const f = fig(t), c = cursor(t);
+    // marquee + handles while selected
+    if (t >= 1.0 && t < KICK1) {
+      const o = t >= 2.5 ? dragOff(t) : [0, 0], u = t < 1.6 ? c.marquee : 1;
+      const b = [SEL0[0] + o[0], SEL0[1] + o[1], lerp(SEL0[0], SEL0[2], u) + o[0], lerp(SEL0[1], SEL0[3], u) + o[1]];
+      ctx.save(); ctx.fillStyle = 'rgba(52,108,250,.12)'; ctx.fillRect(b[0], b[1], b[2] - b[0], b[3] - b[1]); ctx.strokeStyle = PAL.sel; ctx.lineWidth = 3; ctx.setLineDash([12, 8]); ctx.lineDashOffset = -t * 40; ctx.strokeRect(b[0], b[1], b[2] - b[0], b[3] - b[1]); ctx.setLineDash([]);
+      if (u >= 1) for (const [x, y] of [[b[0], b[1]], [b[2], b[1]], [b[0], b[3]], [b[2], b[3]], [(b[0] + b[2]) / 2, b[1]], [(b[0] + b[2]) / 2, b[3]], [b[0], (b[1] + b[3]) / 2], [b[2], (b[1] + b[3]) / 2]]) { ctx.fillStyle = PAL.white; ctx.fillRect(x - 8, y - 8, 16, 16); ctx.strokeRect(x - 8, y - 8, 16, 16); }
+      ctx.restore();
+    }
+    // burst selection box at the kick: dashed fragments fly out
+    if (t >= KICK1 && t < KICK1 + .8) { const o = dragOff(KICK1), b = [SEL0[0] + o[0], SEL0[1] + o[1], SEL0[2] + o[0], SEL0[3] + o[1]], dt = t - KICK1, rr = mulberry32(77);
+      for (let k = 0; k < 16; k++) { const side = k % 4, u = rr(), px = side < 2 ? lerp(b[0], b[2], u) : side === 2 ? b[0] : b[2], py = side === 0 ? b[1] : side === 1 ? b[3] : lerp(b[1], b[3], u);
+        const cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2, a = Math.atan2(py - cy, px - cx), v = 400 + rr() * 500, x = px + Math.cos(a) * v * dt, y = py + Math.sin(a) * v * dt + .5 * G * dt * dt;
+        ctx.save(); ctx.globalAlpha = 1 - dt / .8; ink(ctx, [[x, y], [x + Math.cos(a + 1.57) * 22, y + Math.sin(a + 1.57) * 22]], 5, PAL.sel); ctx.restore(); } }
+    const out = drawFigure(ctx, { x: f.x, y: f.y, s: S, dir: f.dir, headR: .3, pose: f.pose, face: null, ink: PAL.body, bodyColor: PAL.body, headFill: PAL.body, lw: S * .14, headLw: 1, seed: 1, decor: null });
+    scarf(t, out, f);
+    // thrown shard
+    if (t >= THROW && t < THROW + .35) { const u = inv(THROW, THROW + .35, t), from = out.hands.r, to = [P ? 760 : 1250, TB - 330];
+      const x = lerp(f.x + S * .8, to[0], u), y = lerp(TB - S * 1.9, to[1], u) - Math.sin(Math.PI * u) * 80;
+      ctx.save(); ctx.translate(x, y); ctx.rotate(u * 18); ctx.fillStyle = PAL.win; ctx.strokeStyle = PAL.ink; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(-22, -14); ctx.lineTo(24, -6); ctx.lineTo(-4, 20); ctx.closePath(); ctx.fill(); ctx.stroke(); ctx.restore(); }
+    if (t < 13.0) drawCursor(c);
+    impact([sitX + dragOff(KICK1)[0], WIN.y0 + dragOff(KICK1)[1]], t, KICK1, PAL.sel);
+    impact([closeX, WIN.y0 + 28], t, KICK2, PAL.close);
+    impact([P ? 760 : 1250, TB - 330], t, THROW + .35, PAL.gold);
+    ctx.restore();
+  },
+  events: [
+    { t: 0.3, sfx: 'cursor-whoosh', gain: -16 }, { t: 1.0, sfx: 'mouse-click', gain: -12 }, { t: 1.7, sfx: 'tiny-yelp', gain: -18 },
+    { t: 2.5, sfx: 'drag-scrape-soft', gain: -20 }, { t: KICK1, sfx: 'glass-plink-burst', gain: -10 }, { t: 5.0, sfx: 'landing-thud-small', gain: -12 },
+    { t: 5.4, sfx: 'tiny-footsteps-run', gain: -18 }, { t: LEAP, sfx: 'jump-whoosh', gain: -14 }, { t: LEAP + .8, sfx: 'landing-tap', gain: -14 },
+    { t: KICK2, sfx: 'window-shatter', gain: -6 }, ...[0, 1, 2, 3].map(k => ({ t: 8.9 + k * .13, sfx: 'shard-tinkle', gain: -16 })),
+    { t: THROW, sfx: 'throw-swish', gain: -14 }, { t: THROW + .35, sfx: 'cursor-bonk', gain: -8 }, { t: 12.95, sfx: 'bin-lid-clank', gain: -12 }, { t: 13.2, sfx: 'hand-dust-pat', gain: -18 },
+  ],
+});
+
+</script>
+</body>
+</html>
